@@ -215,6 +215,11 @@ namespace G3D
 
         public static bool load_from(string path)
         {
+            // Already loaded: do not call LoadLibrary again. Every extra LoadLibrary increments the
+            // module reference count, which a single FreeLibrary in unload() would never balance.
+            if (loaded())
+                return true;
+
             G3D_SDK_LIB_HANDLE = LoadLibrary(path);
             if (G3D_SDK_LIB_HANDLE == IntPtr.Zero)
                 return false;
@@ -280,8 +285,10 @@ namespace G3D
                     "g3d_sdk_ht_get_user_guidance"
                 );
             }
-            catch (Exception)
+            catch (Exception e)
             {
+                Debug.LogError("[G3D] Headtracking library is missing an entry point: " + e.Message);
+                unload();
                 return false;
             }
             return true;
