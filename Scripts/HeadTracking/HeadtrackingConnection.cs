@@ -42,6 +42,13 @@ namespace G3D
 
         private static object headPosLock = new object();
 
+        /// <summary>
+        /// Guards loading/initializing and finalizing/unloading the native library.
+        /// The library state in HeadTrackingSDK is static and shared by all connections (and all scenes).
+        /// </summary>
+        private static readonly object libraryLock = new object();
+        private static bool quitHandlerRegistered = false;
+
         private Queue<string> headPositionLog;
 
         /// <summary>
@@ -62,10 +69,10 @@ namespace G3D
             }
         }
 
-        ~HeadtrackingConnection()
-        {
-            deinitLibrary();
-        }
+        // NOTE: There is intentionally no finalizer here.
+        // The native library is shared by all connections across scene loads. A finalizer would run
+        // on the GC finalizer thread at an arbitrary time after a scene change and shut down the library
+        // the new scene is already using. The library is shut down once on Application.quitting instead.
 
         public void startHeadTracking()
         {
@@ -81,24 +88,26 @@ namespace G3D
 
         public void initLibrary()
         {
-            if (HeadTrackingSDK.ht_is_initialized())
+            lock (libraryLock)
             {
-                Debug.LogWarning("Headtracking library is already initialized");
-                return;
-            }
-            if (HeadTrackingSDK.load_from(getLibraryPath()))
-            {
-                if (HeadTrackingSDK.ht_init()) { }
-                else
+                registerQuitHandler();
+
+                // The library is shared across scenes; a camera in a newly loaded scene simply reuses it.
+                if (!HeadTrackingSDK.ht_is_initialized())
                 {
-                    Debug.LogError("Failed to initialize headtracking library");
-                    return;
+                    if (!HeadTrackingSDK.load_from(getLibraryPath()))
+                    {
+                        Debug.LogError("Failed to load headtracking library");
+                        return;
+                    }
+                    if (!HeadTrackingSDK.ht_init())
+                    {
+                        Debug.LogError("Failed to initialize headtracking library");
+                        // free the module so a later retry starts from a clean state
+                        HeadTrackingSDK.unload();
+                        return;
+                    }
                 }
-            }
-            else
-            {
-                Debug.LogError("Failed to load headtracking library");
-                return;
             }
 
             // set initial values
@@ -119,22 +128,51 @@ namespace G3D
             basicWorkingDistance = monitorParameters.basicWorkingDistanceMM / 1000.0f; // convert from mm to m
         }
 
+        /// <summary>
+        /// Stops head tracking and unloads the native library for the whole application.
+        /// Do not call this when a scene is unloaded: cameras in other (or newly loaded) scenes share the library.
+        /// It is called automatically on Application.quitting.
+        /// </summary>
         public void deinitLibrary()
         {
-            if (!HeadTrackingSDK.ht_is_initialized())
+            shutdownLibrary();
+        }
+
+        private static void registerQuitHandler()
+        {
+            if (quitHandlerRegistered)
             {
                 return;
             }
+            Application.quitting += shutdownLibrary;
+            quitHandlerRegistered = true;
+        }
 
-            try
+        private static void shutdownLibrary()
+        {
+            lock (libraryLock)
             {
-                HeadTrackingSDK.ht_stop();
-                HeadTrackingSDK.ht_fin();
-                HeadTrackingSDK.unload();
-            }
-            catch (Exception e)
-            {
-                Debug.Log(e);
+                if (!HeadTrackingSDK.loaded())
+                {
+                    return;
+                }
+
+                try
+                {
+                    if (HeadTrackingSDK.ht_is_initialized())
+                    {
+                        HeadTrackingSDK.ht_stop();
+                        HeadTrackingSDK.ht_fin();
+                    }
+                }
+                catch (Exception e)
+                {
+                    Debug.Log(e);
+                }
+                finally
+                {
+                    HeadTrackingSDK.unload();
+                }
             }
         }
 
@@ -541,11 +579,23 @@ namespace G3D
                 }
                 return "G3DSDK64.dll"; // fallback to default name if not found
             #else
-                // In a standalone build, Unity copies the plugin next to the executable
-                string pluginsDir = Path.Combine(
-                    Path.GetDirectoryName(Application.dataPath),
-                    Application.productName + "_Data", "Plugins", "x86_64");
-                return Path.Combine(pluginsDir, "G3DSDK64.dll");
+                // In a standalone build, Unity copies the plugin into <ExeName>_Data/Plugins/x86_64.
+                // Application.dataPath already points to <ExeName>_Data, which is named after the
+                // executable (chosen in the build dialog), not after Application.productName.
+                string pluginsDir = Path.Combine(Application.dataPath, "Plugins");
+                string[] candidates =
+                {
+                    Path.Combine(pluginsDir, "x86_64", "G3DSDK64.dll"),
+                    Path.Combine(pluginsDir, "G3DSDK64.dll") // older Unity versions
+                };
+                foreach (string candidate in candidates)
+                {
+                    if (File.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+                return candidates[0];
             #endif
         }
     }
